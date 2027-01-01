@@ -1,0 +1,7 @@
+[package]
+name = "winkik-core"
+version.workspace = true
+edition = "2024"
+license.workspace = true
+authors = ["KIK"]
+description = "Process boundaries for WinKIK on Windows 11"

@@ -1,0 +1,280 @@
+//! TAR (plain or packed with gzip, bzip2, xz, zstd) and RAR (#2672), read by the libarchive Windows brings along:
+//! archiveint.dll, which its tar.exe and Explorer use as well. Not tar.exe itself: it leaves out files whose name the
+//! system's code page cannot say. Names, writing and progress are ours, as for ZIP; nothing is ever written through a link.
+//! shortcut: libarchive does not compare every check sum (not that of a file stored in a RAR without packing, nor gzip's), so
+//! such damage goes unnoticed here as it does in tar.exe.
+use super::*;
+use crate::{exact as fs, zipx::{mark, safe_path, set_mtime, unused}};
+use std::{ffi::{CStr, c_char, c_int, c_void}, io::Write, path::{Path, PathBuf}, sync::{OnceLock, atomic::Ordering::Relaxed}, time::{Duration, SystemTime, UNIX_EPOCH}};
+use windows_sys::{Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW}, w};
+
+const ENDINGS: [&str; 10] = [".rar", ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz", ".tar.zst", ".tzst"];
+const EOF: c_int = 1;
+const RETRY: c_int = -10;
+const WARN: c_int = -20; // and below: this entry, or all of the archive, cannot be read
+
+type Archive = *mut c_void;
+type Entry = *mut c_void;
+
+macro_rules! library {
+    ($(fn $name:ident($($ty:ty),*) -> $ret:ty;)*) => {
+        struct Lib { $($name: unsafe extern "C" fn($($ty),*) -> $ret,)* }
+        impl Lib {
+            /// Kept loaded for the life of the process, as these function pointers are.
+            fn load() -> Option<Lib> {
+                unsafe {
+                    let dll = LoadLibraryExW(w!("archiveint.dll"), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+                    if dll.is_null() { return None; }
+                    Some(Lib { $($name: std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "C" fn($($ty),*) -> $ret>(
+                        GetProcAddress(dll, concat!(stringify!($name), "\0").as_ptr())?),)* })
+                }
+            }
+        }
+    };
+}
+
+library! {
+    fn archive_read_new() -> Archive;
+    fn archive_read_support_filter_all(Archive) -> c_int;
+    fn archive_read_support_format_all(Archive) -> c_int;
+    fn archive_read_set_options(Archive, *const c_char) -> c_int;
+    fn archive_read_open_filename_w(Archive, *const u16, usize) -> c_int;
+    fn archive_read_next_header(Archive, *mut Entry) -> c_int;
+    fn archive_read_data(Archive, *mut c_void, usize) -> isize;
+    fn archive_read_free(Archive) -> c_int;
+    fn archive_filter_bytes(Archive, c_int) -> i64;
+    fn archive_error_string(Archive) -> *const c_char;
+    fn archive_entry_pathname_w(Entry) -> *const u16;
+    fn archive_entry_hardlink_w(Entry) -> *const u16;
+    fn archive_entry_filetype(Entry) -> u16;
+    fn archive_entry_mtime(Entry) -> i64;
+    fn archive_entry_size(Entry) -> i64;
+}
+
+fn lib() -> Option<&'static Lib> {
+    static LIB: OnceLock<Option<Lib>> = OnceLock::new();
+    LIB.get_or_init(Lib::load).as_ref()
+}
+
+/// The name without the archive's ending ("a" for "a.tar.gz"), for an archive that can be unpacked here.
+pub(crate) fn stem(p: &Path) -> Option<String> {
+    let name = p.file_name()?.to_string_lossy().into_owned();
+    let low = name.to_ascii_lowercase();
+    let end = ENDINGS.iter().find(|e| low.len() > e.len() && low.ends_with(*e))?;
+    lib()?;
+    Some(name[..name.len() - end.len()].to_string())
+}
+
+/// True for stream-compressed TAR archives where even header inspection must decompress the stream.
+pub(crate) fn is_stream_compressed(p: &Path) -> bool {
+    let Some(name) = p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()) else { return false };
+    ENDINGS[2..].iter().any(|e| name.len() > e.len() && name.ends_with(*e))
+}
+
+fn unix_to_filetime(secs: i64) -> u64 {
+    u64::try_from(secs).ok().filter(|&s| s > 0).map_or(0, |s| s.saturating_mul(10_000_000).saturating_add(116_444_736_000_000_000))
+}
+
+struct Reader(&'static Lib, Archive);
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        unsafe { (self.0.archive_read_free)(self.1) };
+    }
+}
+
+impl Reader {
+    /// `utf8`: names without a mark of their own (an ordinary TAR has none) are UTF-8, not the system's code page.
+    fn open(archive: &Path, utf8: bool) -> Result<Reader, String> {
+        let lib = lib().ok_or("archiveint.dll")?;
+        unsafe {
+            let r = Reader(lib, (lib.archive_read_new)());
+            if r.1.is_null() { return Err("archiveint.dll".into()); }
+            (lib.archive_read_support_filter_all)(r.1);
+            (lib.archive_read_support_format_all)(r.1);
+            if utf8 { (lib.archive_read_set_options)(r.1, c"hdrcharset=UTF-8".as_ptr()); }
+            let path = crate::w(&fs::exact(archive).to_string_lossy());
+            if (lib.archive_read_open_filename_w)(r.1, path.as_ptr(), 1 << 18) < WARN { return Err(r.error()); }
+            Ok(r)
+        }
+    }
+
+    fn error(&self) -> String {
+        let s = unsafe { (self.0.archive_error_string)(self.1) };
+        if s.is_null() { "?".into() } else { unsafe { CStr::from_ptr(s) }.to_string_lossy().into_owned() }
+    }
+
+    /// The next entry; None at the end.
+    fn next(&self) -> Result<Option<Entry>, String> {
+        let mut e = std::ptr::null_mut();
+        loop {
+            return match unsafe { (self.0.archive_read_next_header)(self.1, &mut e) } {
+                EOF => Ok(None),
+                RETRY => continue,
+                r if r < WARN => Err(self.error()),
+                _ => Ok(Some(e)),
+            };
+        }
+    }
+}
+
+/// A name of the archive, with "_" for a colon, as Windows' own tar.exe has it: `safe_path` takes one for a drive or a stream.
+unsafe fn text(s: *const u16) -> Option<String> {
+    if s.is_null() { return None; }
+    let len = (0..).take_while(|&i| unsafe { *s.add(i) } != 0).count();
+    let name = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(s, len) });
+    Some(name.replace(':', "_"))
+}
+
+/// Unpacks everything into `out`. Err("cancelled") after a cancel, as from the ZIP code.
+pub(super) fn extract(archive: &Path, out: &Path, p: &Progress) -> Result<(), String> {
+    p.total_bytes.fetch_add(fs::metadata(archive).map_or(0, |m| m.len()), Relaxed);
+    let mut shown = 0;
+    if unpack(archive, out, p, true, &mut shown)? { return Ok(()); }
+    let _ = fs::remove_dir_all(out); // made just now; its names were not UTF-8: once more, in the system's code page
+    if unpack(archive, out, p, false, &mut shown)? { Ok(()) } else { Err(tr!("rust_explorer.bad_name").into()) }
+}
+
+/// Ok(false): a name could not be read. `shown`: how much of the archive the progress has counted already.
+fn unpack(archive: &Path, out: &Path, p: &Progress, utf8: bool, shown: &mut i64) -> Result<bool, String> {
+    let r = Reader::open(archive, utf8)?;
+    fs::create_dir_all(out).map_err(|e| e.to_string())?;
+    let (mut dirs, mut links) = (Vec::<(PathBuf, SystemTime)>::new(), 0);
+    let mut buf = vec![0u8; 1 << 18];
+    let zone = mark::of(archive);
+    while let Some(e) = r.next()? {
+        if !p.wait() { return Err("cancelled".into()); }
+        let Some(name) = (unsafe { text((r.0.archive_entry_pathname_w)(e)) }) else { return Ok(false) };
+        let Some(path) = safe_path(out, &name)? else { continue };
+        let ctx = |x: std::io::Error| format!("{name}: {x}");
+        let time = u64::try_from(unsafe { (r.0.archive_entry_mtime)(e) }).ok().filter(|&s| s > 0).and_then(|s| UNIX_EPOCH.checked_add(Duration::from_secs(s)));
+        let hard = unsafe { text((r.0.archive_entry_hardlink_w)(e)) };
+        match unsafe { (r.0.archive_entry_filetype)(e) } & 0xF000 {
+            0x4000 => {
+                fs::create_dir_all(&path).map_err(ctx)?;
+                dirs.extend(time.map(|t| (path, t)));
+                continue;
+            }
+            0x8000 | 0 => {}
+            _ => { links += 1; continue } // a symbolic link, a device: a file written through a link could leave the folder
+        }
+        let path = unused(path);
+        if let Some(d) = path.parent() { fs::create_dir_all(d).map_err(ctx)?; }
+        let mut f = fs::File::create_new(&path).map_err(ctx)?;
+        if let Some(m) = &zone { mark::put(&path, m); } // before set_modified: it changes the time
+        if let Some(from) = hard { // the same file once more: only its first name has the data
+            let from = safe_path(out, &from)?.ok_or_else(|| name.clone())?;
+            let mut from = fs::File::open(from).map_err(ctx)?;
+            std::io::copy(&mut from, &mut f).map_err(ctx)?;
+            continue;
+        }
+        loop {
+            let n = unsafe { (r.0.archive_read_data)(r.1, buf.as_mut_ptr().cast(), buf.len()) };
+            if n == RETRY as isize { continue; }
+            if n < 0 { return Err(format!("{name}: {}", r.error())); }
+            if n == 0 { break; }
+            f.write_all(&buf[..n as usize]).map_err(ctx)?;
+            let read = unsafe { (r.0.archive_filter_bytes)(r.1, -1) };
+            if read > *shown { p.bytes.fetch_add((read - *shown) as u64, Relaxed); *shown = read; }
+            if !p.wait() { return Err("cancelled".into()); }
+        }
+        if let Some(t) = time { let _ = f.set_modified(t); }
+    }
+    for (d, t) in dirs.into_iter().rev() { set_mtime(&d, t); } // writing into a folder changes its time
+    if links > 0 { return Err(links_left_out(links)); }
+    Ok(true)
+}
+
+fn links_left_out(n: u32) -> String {
+    trf!("rust_explorer.symbolic_links_were_left_out_everything", n = n)
+}
+
+/// Visits every regular file and folder entry in a TAR or RAR archive: `(name, is_dir, size, filetime)`.
+pub(crate) fn list_entries(archive: &Path, mut visit: impl FnMut(&str, bool, u64, u64)) -> Result<(), String> {
+    if list_pass(archive, true, &mut visit)? { return Ok(()); }
+    if list_pass(archive, false, &mut visit)? { Ok(()) } else { Err(tr!("rust_explorer.bad_name").into()) }
+}
+
+fn list_pass(archive: &Path, utf8: bool, visit: &mut impl FnMut(&str, bool, u64, u64)) -> Result<bool, String> {
+    let r = Reader::open(archive, utf8)?;
+    while let Some(e) = r.next()? {
+        let Some(name) = (unsafe { text((r.0.archive_entry_pathname_w)(e)) }) else { return Ok(false) };
+        let ft = unsafe { (r.0.archive_entry_filetype)(e) } & 0xF000;
+        let is_dir = match ft {
+            0x4000 => true,
+            0x8000 | 0 => false,
+            _ => continue,
+        };
+        let size = u64::try_from(unsafe { (r.0.archive_entry_size)(e) }).unwrap_or(0);
+        let time = unix_to_filetime(unsafe { (r.0.archive_entry_mtime)(e) });
+        visit(&name, is_dir, size, time);
+    }
+    Ok(true)
+}
+
+/// Extracts only the entries selected by `names` (files or folders, '/' separated) into `out`.
+pub(crate) fn extract_some(archive: &Path, names: &[String], out: &Path, total: impl FnOnce(u64), mut step: impl FnMut(u64) -> bool) -> Result<(), String> {
+    total(fs::metadata(archive).map_or(0, |m| m.len()));
+    let (mut made, mut shown) = (crate::zipx::Made::default(), 0i64);
+    let r = match extract_some_pass(archive, names, out, true, &mut shown, &mut step, &mut made) {
+        Ok(true) => Ok(()),
+        Ok(false) => {
+            made.remove();
+            made = crate::zipx::Made::default();
+            if extract_some_pass(archive, names, out, false, &mut shown, &mut step, &mut made)? { Ok(()) } else { Err(tr!("rust_explorer.bad_name").into()) }
+        }
+        Err(e) => Err(e),
+    };
+    if r.as_ref().is_err_and(|e| e == "cancelled") { made.remove(); }
+    r
+}
+
+fn extract_some_pass(archive: &Path, names: &[String], out: &Path, utf8: bool, shown: &mut i64, step: &mut impl FnMut(u64) -> bool, made: &mut crate::zipx::Made) -> Result<bool, String> {
+    let r = Reader::open(archive, utf8)?;
+    let chosen: std::collections::HashSet<&str> = names.iter().map(|s| s.trim_matches('/')).collect();
+    made.add(out);
+    fs::create_dir_all(out).map_err(|e| e.to_string())?;
+    let (mut dirs, mut buf, zone) = (Vec::<(PathBuf, SystemTime)>::new(), vec![0u8; 1 << 18], mark::of(archive));
+    while let Some(e) = r.next()? {
+        let Some(name) = (unsafe { text((r.0.archive_entry_pathname_w)(e)) }) else { return Ok(false) };
+        let Some(rel) = crate::zipx::pick_rel(&name, &chosen) else { continue };
+        let Some(path) = safe_path(out, &rel)? else { continue };
+        let ctx = |x: std::io::Error| format!("{name}: {x}");
+        let time = u64::try_from(unsafe { (r.0.archive_entry_mtime)(e) }).ok().filter(|&s| s > 0).and_then(|s| UNIX_EPOCH.checked_add(Duration::from_secs(s)));
+        let hard = unsafe { text((r.0.archive_entry_hardlink_w)(e)) };
+        match unsafe { (r.0.archive_entry_filetype)(e) } & 0xF000 {
+            0x4000 => { made.add(&path); fs::create_dir_all(&path).map_err(ctx)?; dirs.extend(time.map(|t| (path, t))); continue; }
+            0x8000 | 0 => {}
+            _ => continue,
+        }
+        let path = unused(path);
+        made.add(&path);
+        if let Some(d) = path.parent() { fs::create_dir_all(d).map_err(ctx)?; }
+        let mut f = fs::File::create_new(&path).map_err(ctx)?;
+        if let Some(m) = &zone { mark::put(&path, m); }
+        if let Some(from) = hard {
+            let Some(from_rel) = crate::zipx::pick_rel(&from, &chosen) else { continue };
+            let from = safe_path(out, &from_rel)?.ok_or_else(|| name.clone())?;
+            std::io::copy(&mut fs::File::open(from).map_err(ctx)?, &mut f).map_err(ctx)?;
+            if let Some(t) = time { let _ = f.set_modified(t); }
+            continue;
+        }
+        loop {
+            let n = unsafe { (r.0.archive_read_data)(r.1, buf.as_mut_ptr().cast(), buf.len()) };
+            if n == RETRY as isize { continue; }
+            if n < 0 { return Err(format!("{name}: {}", r.error())); }
+            if n == 0 { break; }
+            f.write_all(&buf[..n as usize]).map_err(ctx)?;
+            let read = unsafe { (r.0.archive_filter_bytes)(r.1, -1) };
+            let delta = if read > *shown { let d = (read - *shown) as u64; *shown = read; d } else { 0 };
+            if !step(delta) { return Err("cancelled".into()); }
+        }
+        if let Some(t) = time { let _ = f.set_modified(t); }
+    }
+    for (d, t) in dirs.into_iter().rev() { set_mtime(&d, t); }
+    Ok(true)
+}
+
+#[cfg(test)]
+#[path = "tar_rar_tests.rs"]
+mod tests;

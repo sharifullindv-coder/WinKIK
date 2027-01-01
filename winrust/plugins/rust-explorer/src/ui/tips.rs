@@ -1,0 +1,189 @@
+#![allow(unsafe_op_in_unsafe_fn)]
+use super::*;
+
+// ---------- toolbar tooltips ----------
+
+pub(crate) const TIP_TIMER: usize = 5;
+pub(crate) const TIP_DELAY: u32 = 450; // how long the pointer rests on a button before its tooltip shows
+pub(crate) const TIP_GAP: i32 = 6;
+
+/// Tooltip text of a toolbar element ("" = none), so every button says what it does.
+pub(crate) fn tip_text(k: i32) -> &'static str {
+    match k {
+        BACK => tr!("rust_explorer.back_2"),
+        FWD => tr!("rust_explorer.forward"),
+        UP => tr!("rust_explorer.up"),
+        RELOAD => tr!("rust_explorer.refresh_2"),
+        NEW => new_label(),
+        SEARCH => tr!("rust_explorer.search_2"),
+        VIEW => viewmode::title(),
+        MORE => tr!("rust_explorer.folder_menu"),
+        SCOPE => tr!("rust_explorer.search_scope_click_to_switch"),
+        SIDE => tr!("rust_explorer.details_pane"),
+        TABS_PREV => tr!("rust_explorer.previous_tabs"),
+        TABS_NEXT => tr!("rust_explorer.next_tabs"),
+        PLUS => tr!("rust_explorer.new_tab"),
+        k if (CMD..CMD_END).contains(&k) => [
+            tr!("rust_explorer.cut_2"),
+            tr!("rust_explorer.copy_4"),
+            tr!("rust_explorer.paste_2"),
+            tr!("rust_explorer.rename_2"),
+            tr!("rust_explorer.delete_3"),
+            ps_label(),
+            ps_admin_label(),
+        ][(k - CMD) as usize],
+        _ => "",
+    }
+}
+
+/// The tooltip of element `k`: a tab says which folder it is, its name is often cut or the same as another tab's.
+pub(crate) fn tip_of(k: i32) -> String {
+    if let Some(t) = crumb_tip(k) { return t; }
+    let dir = usize::try_from(k - TAB).ok().filter(|_| k < CLOSE).and_then(|i| ST.with(|c| c.try_borrow().ok().and_then(|st| st.tabs.get(i).map(|t| t.dir.clone()))));
+    dir.map_or_else(|| tip_text(k).to_owned(), |d| if d.is_absolute() { d.display().to_string() } else { String::new() }) // This PC and a phone have no path
+}
+
+/// The box of toolbar element `k` in the chrome's client coordinates.
+pub(crate) fn key_rect(l: &Layout, k: i32) -> Option<RECT> {
+    match k {
+        BACK => Some(l.back), FWD => Some(l.fwd), UP => Some(l.up), RELOAD => Some(l.reload), NEW => Some(l.new),
+        SEARCH => Some(l.search), VIEW => Some(l.view), SIDE => Some(l.side), MORE => Some(l.more),
+        TABS_PREV => (l.tabs_prev.right > l.tabs_prev.left).then_some(l.tabs_prev),
+        TABS_NEXT => (l.tabs_next.right > l.tabs_next.left).then_some(l.tabs_next),
+        PLUS => (l.plus.right > l.plus.left).then_some(l.plus),
+        SCOPE => { let r = SCOPE_RECT.get(); (r.right > r.left).then_some(r) }
+        k if (CMD..CMD_END).contains(&k) => l.cmds.get((k - CMD) as usize).copied(),
+        k if (TAB..CLOSE).contains(&k) => l.tabs.get((k - TAB) as usize).copied().filter(|r| r.right > r.left),
+        k if k == CRUMB_OVERFLOW || (CRUMB..CRUMB_CHEV).contains(&k) => crumb_rect(k),
+        _ => None,
+    }
+}
+
+/// Top-left of a `w` x `h` tooltip centered under the screen rect `anchor`, inside `area` (the monitor's work area).
+/// Below the button; above it when there is no room below.
+pub(crate) fn tip_pos(anchor: RECT, (tw, th): (i32, i32), area: RECT, gap: i32) -> (i32, i32) {
+    let x = (anchor.left + (anchor.right - anchor.left - tw) / 2).min(area.right - tw).max(area.left);
+    let y = if anchor.bottom + gap + th <= area.bottom { anchor.bottom + gap } else { (anchor.top - gap - th).max(area.top) };
+    (x, y)
+}
+
+unsafe extern "system" fn tip_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if m != WM_PAINT { return DefWindowProcW(h, m, wp, lp); }
+    let mut ps: PAINTSTRUCT = std::mem::zeroed();
+    let dc = BeginPaint(h, &mut ps);
+    let mut r: RECT = std::mem::zeroed();
+    GetClientRect(h, &mut r);
+    fill(dc, r, pal().line, sc(8));
+    fill(dc, rc(1, 1, r.right - 1, r.bottom - 1), pal().bg, sc(7));
+    let f = font(12, 400, ui_face()) as HFONT;
+    let of = SelectObject(dc, f);
+    SetBkMode(dc, TRANSPARENT as i32);
+    SetTextColor(dc, pal().text); // the tip follows the current style, so its label stays readable in dark and light themes
+    let mut tr = rc(sc(10), sc(5), r.right - sc(9), r.bottom - sc(5));
+    TIPTEXT.with_borrow(|s| { DrawTextW(dc, w(s).as_ptr(), -1, &mut tr, DT_LEFT | DT_NOPREFIX | DT_WORDBREAK); });
+    SelectObject(dc, of);
+    DeleteObject(f);
+    EndPaint(h, &ps);
+    0
+}
+
+pub(crate) unsafe fn hide_tip(hwnd: HWND) {
+    KillTimer(hwnd, TIP_TIMER);
+    let tw = TIPWND.get() as HWND;
+    if !tw.is_null() && IsWindowVisible(tw) != 0 { ShowWindow(tw, SW_HIDE); }
+}
+
+/// Shows the tooltip of toolbar element `k` right under its button.
+pub(crate) unsafe fn show_tip(hwnd: HWND, k: i32) {
+    let text = tip_of(k);
+    if text.is_empty() { return; }
+    let mut cr: RECT = std::mem::zeroed();
+    GetClientRect(hwnd, &mut cr);
+    let l = layout(cr.right, ST.with(|c| c.try_borrow().map_or(1, |s| s.tabs.len())));
+    let Some(r) = key_rect(&l, k) else { return };
+    let mut tw = TIPWND.get() as HWND;
+    if tw.is_null() {
+        let inst = GetModuleHandleW(ptr::null());
+        let class = w("RxTip");
+        let wc = WNDCLASSW { lpfnWndProc: Some(tip_proc), hInstance: inst, lpszClassName: class.as_ptr(), ..std::mem::zeroed() };
+        RegisterClassW(&wc);
+        tw = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, class.as_ptr(), ptr::null(), WS_POPUP, 0, 0, 1, 1, GetAncestor(hwnd, GA_ROOT), ptr::null_mut(), inst, ptr::null());
+        TIPWND.set(tw as isize);
+    }
+    if tw.is_null() { return; }
+    // measure the text at 12 px, the same font the painter uses
+    let dc = GetDC(tw);
+    let f = font(12, 400, ui_face()) as HFONT;
+    let of = SelectObject(dc, f);
+    let mut tr = rc(0, 0, 0, 0);
+    DrawTextW(dc, w(&text).as_ptr(), -1, &mut tr, DT_CALCRECT | DT_NOPREFIX | DT_SINGLELINE);
+    SelectObject(dc, of);
+    DeleteObject(f);
+    ReleaseDC(tw, dc);
+    let (t_w, t_h) = (tr.right + sc(20), tr.bottom + sc(10));
+    let mut at = POINT { x: r.left, y: r.top };
+    ClientToScreen(hwnd, &mut at);
+    let bw = r.right - r.left;
+    let anchor = rc(at.x, at.y, at.x + bw, at.y + (r.bottom - r.top));
+    let mut mi: MONITORINFO = std::mem::zeroed();
+    mi.cbSize = size_of::<MONITORINFO>() as u32;
+    let area = if GetMonitorInfoW(MonitorFromPoint(POINT { x: at.x + bw / 2, y: at.y }, MONITOR_DEFAULTTONEAREST), &mut mi) != 0 {
+        mi.rcWork
+    } else {
+        rc(0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN))
+    };
+    let (x, y) = tip_pos(anchor, (t_w, t_h), area, sc(TIP_GAP));
+    TIPTEXT.replace(text);
+    SetWindowRgn(tw, CreateRoundRectRgn(0, 0, t_w + 1, t_h + 1, sc(8), sc(8)), 1);
+    SetWindowPos(tw, HWND_TOPMOST, x, y, t_w, t_h, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOREDRAW);
+    InvalidateRect(tw, ptr::null(), 0);
+}
+
+/// Floating hint that follows the pointer while a dragged tab is outside the tab bar.
+pub(crate) unsafe fn show_drag_hint(hwnd: HWND, x: i32, y: i32, text: &str) {
+    let mut tw = TIPWND.get() as HWND;
+    if tw.is_null() {
+        let inst = GetModuleHandleW(ptr::null());
+        let class = w("RxTip");
+        let wc = WNDCLASSW { lpfnWndProc: Some(tip_proc), hInstance: inst, lpszClassName: class.as_ptr(), ..std::mem::zeroed() };
+        RegisterClassW(&wc);
+        tw = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, class.as_ptr(), ptr::null(), WS_POPUP, 0, 0, 1, 1, GetAncestor(hwnd, GA_ROOT), ptr::null_mut(), inst, ptr::null());
+        TIPWND.set(tw as isize);
+    }
+    if tw.is_null() { return; }
+    let fresh = TIPTEXT.with_borrow(|s| s.as_str() != text);
+    if fresh {
+        let dc = GetDC(tw);
+        let f = font(12, 400, ui_face()) as HFONT;
+        let of = SelectObject(dc, f);
+        let mut tr = rc(0, 0, 0, 0);
+        DrawTextW(dc, w(text).as_ptr(), -1, &mut tr, DT_CALCRECT | DT_NOPREFIX | DT_SINGLELINE);
+        SelectObject(dc, of);
+        DeleteObject(f);
+        ReleaseDC(tw, dc);
+        let (t_w, t_h) = (tr.right + sc(20), tr.bottom + sc(10));
+        TIPSIZE.set((t_w, t_h));
+        TIPTEXT.replace(text.to_owned());
+        SetWindowRgn(tw, CreateRoundRectRgn(0, 0, t_w + 1, t_h + 1, sc(8), sc(8)), 1);
+        InvalidateRect(tw, ptr::null(), 0);
+    }
+    let (t_w, t_h) = TIPSIZE.get();
+    let mut pt = POINT { x, y };
+    ClientToScreen(hwnd, &mut pt);
+    let mut mi: MONITORINFO = std::mem::zeroed();
+    mi.cbSize = size_of::<MONITORINFO>() as u32;
+    let area = if GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mut mi) != 0 {
+        mi.rcWork
+    } else {
+        rc(0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN))
+    };
+    let px = (pt.x + sc(16)).clamp(area.left, (area.right - t_w).max(area.left));
+    let py = if pt.y + sc(18) + t_h <= area.bottom { pt.y + sc(18) } else { (pt.y - t_h - sc(12)).max(area.top) };
+    SetWindowPos(tw, HWND_TOPMOST, px, py, t_w, t_h, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOREDRAW);
+}
+
+/// Hides the toolbar tooltip now (the window went inactive while the pointer still rested on a button).
+pub unsafe fn dismiss_tip() {
+    let tab = ST.with(|c| c.try_borrow().map_or(ptr::null_mut(), |s| s.tab));
+    if !tab.is_null() { hide_tip(tab); }
+}

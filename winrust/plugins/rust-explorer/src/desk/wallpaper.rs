@@ -1,0 +1,359 @@
+use crate::*;
+use super::{DRAG_FROM, WORKERW, work_area};
+use super::wallpaper_input::wallpaper_input;
+use super::wallpaper_we::{
+    WPE_ADOPTED, adopt_wpe_wall, enforce_wpe_anchor_exstyle, ensure_wpe_pair, hide_wpe_host, layout_wpe_wall,
+    repair_wpe_anchor_if_needed, request_wpe_anchor, should_ensure_wpe_pair, wpe_anchor_requested, wpe_running_at_boot,
+    wpe_toggling_layered,
+};
+pub use super::wallpaper_we::defview_proc;
+use std::cell::Cell;
+use windows_sys::Win32::Graphics::Gdi::{BeginPaint, EndPaint, FillRect, HDC, PAINTSTRUCT, ScreenToClient};
+
+// 120 x 150 ms = 18 s: Wallpaper Engine's startup after logon often takes longer than 3 s (#3766).
+const WPE_FAST_POLLS: u8 = 120;
+
+pub unsafe fn spawn_workerw(h: HWND) {
+    request_wpe_anchor();
+    ensure_wpe_pair();
+    WPE_POLL_LEFT.set(WPE_FAST_POLLS);
+    if WORKERW.get() != 0 && IsWindow(WORKERW.get() as HWND) != 0 { SetTimer(h, 9, 150, None); return; }
+    let mut r: RECT = std::mem::zeroed();
+    GetClientRect(h, &mut r);
+    // clipped to what the icon list leaves free; created hidden and shown at HWND_BOTTOM so it never flashes above icons (#3771)
+    let ww = CreateWindowExW(0, w("WorkerW").as_ptr(), ptr::null(), WS_CHILD | WS_CLIPSIBLINGS, 0, 0, r.right, r.bottom, h, 0 as _, GetModuleHandleW(ptr::null()), ptr::null());
+    if !ww.is_null() {
+        SetWindowPos(ww, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW); // under the icon list
+        WORKERW.set(ww as isize);
+    }
+    SetTimer(h, 9, 150, None);
+}
+
+unsafe fn web_wallpaper(child: HWND) -> bool {
+    // Wallpaper Engine's native DX11 scene already forwards context menus. Its Chromium child consumes them.
+    let mut class = [0u16; 64];
+    let len = GetClassNameW(child, class.as_mut_ptr(), class.len() as i32) as usize;
+    class[..len].iter().copied().eq("WPEDesktopCEFWindow".encode_utf16())
+}
+
+/// A window of another program. Directly under the desktop window such a one is a wallpaper: as on Windows 11 24H2, where the icons'
+/// DefView is a child of Progman, frame-rust puts its own next to it and not into the WorkerW.
+unsafe fn foreign(child: HWND) -> bool {
+    let mut pid = 0;
+    windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(child, &mut pid);
+    pid != 0 && pid != std::process::id()
+}
+
+unsafe fn scan_live_host(host: HWND, h: HWND, mons: &[RECT], live: &mut bool, cutouts: &mut Vec<RECT>, screens: &mut Vec<RECT>) {
+    if host.is_null() || IsWindow(host) == 0 || (host != h && GetParent(host) != h) { return; }
+    let mut child = GetWindow(host, GW_CHILD);
+    while !child.is_null() {
+        if IsWindowVisible(child) != 0 && (host != h || foreign(child)) {
+            *live = true;
+            let mut wr: RECT = std::mem::zeroed();
+            if GetWindowRect(child, &mut wr) != 0 && wr.right > wr.left && wr.bottom > wr.top {
+                let (mut tl, mut br) = (POINT { x: wr.left, y: wr.top }, POINT { x: wr.right, y: wr.bottom });
+                ScreenToClient(h, &mut tl); ScreenToClient(h, &mut br);
+                let cr = RECT { left: tl.x, top: tl.y, right: br.x, bottom: br.y };
+                if !mons.iter().any(|&m| desk_alpha::covers_monitor(cr, m)) { cutouts.push(cr); }
+                else if host == h || web_wallpaper(child) { screens.push(cr); }
+            }
+        }
+        child = GetWindow(child, GW_HWNDNEXT);
+    }
+}
+
+/// Checks for visible wallpapers inside WorkerW or next to it and updates live-alpha mode + non-fullscreen widget cutouts.
+pub unsafe fn check_live(h: HWND, list: HWND) {
+    let (vx, vy, ..) = virt();
+    let mons = super::wall::monitors(vx, vy);
+    let (mut live, mut cutouts, mut screens) = (false, vec![], vec![]);
+
+    // Wallpaper Engine (Win10): create the top-level anchor pair lazily (only after 0x052C or when
+    // wallpaper32/64.exe is running), and once WE has placed its wallpaper in w_wall, fold w_wall in under
+    // the icon list so WE's picture wins over our static image.
+    let adopted = WPE_ADOPTED.get() as HWND;
+    // Container lifetime = the folded-in w_wall HWND still exists under rs-desktop. Do NOT tie it to has_wpe_content:
+    // WE briefly hides its renderer child when switching wallpapers, and treating that as "adoption lost" spawned extra
+    // top-level pairs and dropped the adopted wall tracking.
+    let adopted_alive = !adopted.is_null() && IsWindow(adopted) != 0 && GetParent(adopted) == h;
+    let wpe_active = if adopted_alive {
+        hide_wpe_host();
+        true
+    } else {
+        if !adopted.is_null() {
+            request_wpe_anchor();
+            WPE_POLL_LEFT.set(WPE_FAST_POLLS);
+        }
+        WPE_ADOPTED.set(0);
+        let req = wpe_anchor_requested();
+        let need = should_ensure_wpe_pair(req, !req && wpe_running_at_boot());
+        if need {
+            if !req {
+                request_wpe_anchor();
+                WPE_POLL_LEFT.set(WPE_FAST_POLLS);
+            }
+            ensure_wpe_pair();
+        }
+        need
+    };
+    if wpe_active {
+        adopt_wpe_wall(h, list);
+        layout_wpe_wall(h, list);
+    }
+
+    let ww = WORKERW.get() as HWND;
+    scan_live_host(ww, h, &mons, &mut live, &mut cutouts, &mut screens);
+    scan_live_host(WPE_ADOPTED.get() as HWND, h, &mons, &mut live, &mut cutouts, &mut screens);
+    scan_live_host(h, h, &mons, &mut live, &mut cutouts, &mut screens);
+    // Keep the 150ms fast poll during the logon window; timer 7 (2s) catches a much later startup.
+    if WPE_ADOPTED.get() != 0 {
+        WPE_POLL_LEFT.set(0);
+    } else if WPE_POLL_LEFT.get() > 0 {
+        WPE_POLL_LEFT.set(WPE_POLL_LEFT.get() - 1);
+        SetTimer(h, 9, 150, None);
+    }
+    wallpaper_input(h, list, &screens, &cutouts);
+    let (dx, dy) = list_offset();
+    for r in &mut cutouts { r.left -= dx; r.right -= dx; r.top -= dy; r.bottom -= dy; }
+    desk_alpha::set_live(list, live, cutouts);
+}
+
+/// The desktop's static picture background. false = none to paint.
+pub unsafe fn erase(dc: HDC, _h: HWND) -> bool {
+    let (bmp, cw, ch) = WALL.get();
+    if bmp != 0 { wall::paint(dc, bmp, cw, ch); true } else { false }
+}
+
+/// Route context-menu keys on the desktop's native list without intercepting the rename editor.
+pub unsafe fn context_key(msg: &MSG) -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_APPS, VK_F10, VK_SHIFT};
+    let down = matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN);
+    if !down && !matches!(msg.message, WM_KEYUP | WM_SYSKEYUP) { return false; }
+    let vk = msg.wParam as u16;
+    if vk != VK_APPS && !(vk == VK_F10 && GetKeyState(VK_SHIFT as i32) < 0) { return false; }
+
+    let list = ST.with_borrow(|st| st.list);
+    let desktop = GetParent(list);
+    if msg.hwnd != list && msg.hwnd != desktop { return false; }
+    if down && msg.lParam & (1 << 30) == 0 {
+        SendMessageW(desktop, WM_CONTEXTMENU, msg.hwnd as usize, -1);
+    }
+    true
+}
+
+/// The desktop's own context menu. An empty click is not an item click even if a previous selection remains.
+pub unsafe fn context_menu(h: HWND, list: HWND, lp: LPARAM) {
+    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+    let (row, at) = if lp == -1 {
+        let mut row = -1;
+        if IsWindowVisible(list) != 0 {
+            row = put(list, LVM_GETNEXTITEM, usize::MAX, (LVNI_FOCUSED | LVNI_SELECTED) as isize);
+            if row < 0 { row = put(list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize); }
+        }
+        let mut rc = RECT { left: LVIR_LABEL as i32, ..Default::default() };
+        let mut at = POINT { x: desk_sides().0 + ui::sc(12), y: desk_top() };
+        if row >= 0 && put(list, LVM_GETITEMRECT, row as usize, &mut rc as *mut _ as isize) != 0 {
+            if let Some(tile) = desk_alpha::scaled_tile(row) { rc = tile; }
+            at = POINT { x: rc.left, y: rc.bottom };
+            ClientToScreen(list, &mut at);
+        } else {
+            ClientToScreen(h, &mut at);
+        }
+        (row, at)
+    } else {
+        let at = POINT { x: lp as i16 as i32, y: (lp >> 16) as i16 as i32 };
+        let mut hit = LVHITTESTINFO { pt: at, ..Default::default() };
+        ScreenToClient(list, &mut hit.pt);
+        let row = if IsWindowVisible(list) != 0 {
+            let index = put(list, LVM_HITTEST, 0, &mut hit as *mut _ as isize);
+            if hit.flags & (LVHT_ONITEMICON | LVHT_ONITEMLABEL | LVHT_ONITEMSTATEICON) != 0 { index } else { -1 }
+        } else { -1 };
+        (row, at)
+    };
+    if row < 0 {
+        bg_menu(h, Some(at));
+    } else if let Some(name) = ST.with_borrow(|st| st.rows.get(row as usize).map(|r| r.name.clone())).filter(|n| is_special_row(n)) {
+        // the namespace rows and the home folder: the Shell's own menu on the address; the bin's "properties" answers from ShellExecuteEx (#1106)
+        let path = PathBuf::from(&name);
+        let one = std::slice::from_ref(&path);
+        let extra: Vec<(u32, &str)> = can_shortcut_to_desktop(one).then_some((MENU_SHORTCUT_DESKTOP, send_to_desktop_label())).into_iter().collect();
+        match sh::show(h, one, &extra, Some(at), false) {
+            Ok(sh::MenuChoice::Custom(MENU_PROPERTIES)) => properties(&path),
+            Ok(sh::MenuChoice::Custom(MENU_SHORTCUT_DESKTOP)) => crate::shortcuts_on_desktop(h, one),
+            Ok(sh::MenuChoice::EmptyBin) => recycle::empty_from_menu(h),
+            _ => {}
+        }
+    } else {
+        if put(list, LVM_GETITEMSTATE, row as usize, LVIS_SELECTED as isize) == 0 {
+            let mut item = LVITEMW { stateMask: LVIS_SELECTED | LVIS_FOCUSED, ..Default::default() };
+            put(list, LVM_SETITEMSTATE, usize::MAX, &item as *const _ as isize);
+            item.state = LVIS_SELECTED | LVIS_FOCUSED;
+            put(list, LVM_SETITEMSTATE, row as usize, &item as *const _ as isize);
+        }
+        let (_, dir, paths) = selected();
+        if !paths.is_empty() { item_menu(h, &dir, &paths, Some(at)); }
+    }
+}
+
+/// WorkerW without a wallpaper in it shows the picture wallpaper, like the desktop behind it.
+pub unsafe extern "system" fn workerw_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        HTTRANSPARENT, MA_NOACTIVATEANDEAT, STYLESTRUCT, WINDOWPOS, WM_MOUSEACTIVATE, WM_NCHITTEST,
+        WM_STYLECHANGED, WM_STYLECHANGING, WM_WINDOWPOSCHANGING,
+    };
+    let top_anchor = GetParent(h).is_null();
+    if top_anchor {
+        match m {
+            WM_NCHITTEST => return HTTRANSPARENT as LRESULT,
+            WM_MOUSEACTIVATE => return MA_NOACTIVATEANDEAT as LRESULT,
+            WM_STYLECHANGING if wp == GWL_EXSTYLE as WPARAM && lp != 0 && !wpe_toggling_layered() => {
+                let ss = &mut *(lp as *mut STYLESTRUCT);
+                ss.styleNew = enforce_wpe_anchor_exstyle(ss.styleNew);
+            }
+            WM_STYLECHANGED if wp == GWL_EXSTYLE as WPARAM && !wpe_toggling_layered() => {
+                repair_wpe_anchor_if_needed(h);
+            }
+            WM_WINDOWPOSCHANGING if lp != 0 => {
+                let pos = &mut *(lp as *mut WINDOWPOS);
+                pos.flags |= SWP_NOACTIVATE;
+                if pos.flags & SWP_NOZORDER == 0 {
+                    pos.hwndInsertAfter = HWND_BOTTOM;
+                }
+            }
+            WM_ERASEBKGND => return 1,
+            WM_PAINT => {
+                // Validate without painting: DefWindowProc must never fill a top-level anchor's redirection surface with a solid brush.
+                let mut ps: PAINTSTRUCT = std::mem::zeroed();
+                BeginPaint(h, &mut ps);
+                EndPaint(h, &ps);
+                return 0;
+            }
+            _ => {}
+        }
+    }
+    // the arrow over the desktop: neither this window nor a live wallpaper's window in it (Wallpaper Engine's) has a
+    // cursor of its own, so the one left from the logon (the hourglass) stayed there for good
+    if m == WM_SETCURSOR && (lp & 0xffff) as u32 == HTCLIENT {
+        SetCursor(LoadCursorW(ptr::null_mut(), IDC_ARROW));
+        return 1;
+    }
+    if m == WM_ERASEBKGND {
+        let (bmp, cw, ch) = WALL.get();
+        if bmp != 0 { wall::paint(wp as _, bmp, cw, ch); } else { let mut r: RECT = std::mem::zeroed(); GetClientRect(h, &mut r); FillRect(wp as _, &r, windows_sys::Win32::Graphics::Gdi::GetSysColorBrush(1) as _); }
+        return 1;
+    }
+    DefWindowProcW(h, m, wp, lp)
+}
+
+thread_local! {
+    static LIST_OFFSET: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
+    static CHECK_WORK_AREA: Cell<bool> = const { Cell::new(true) };
+    static LAST_WORK_AREAS: std::cell::RefCell<Vec<RECT>> = const { std::cell::RefCell::new(Vec::new()) };
+    static WPE_POLL_LEFT: Cell<u8> = const { Cell::new(0) };
+}
+
+pub fn list_offset() -> (i32, i32) { LIST_OFFSET.get() }
+
+fn work_bounds(areas: &[RECT], width: i32, height: i32) -> RECT {
+    let mut b = RECT { left: width, top: height, right: 0, bottom: 0 };
+    for a in areas {
+        b.left = b.left.min(a.left);
+        b.top = b.top.min(a.top);
+        b.right = b.right.max(a.right);
+        b.bottom = b.bottom.max(a.bottom);
+    }
+    if b.left >= b.right || b.top >= b.bottom {
+        return RECT { left: 0, top: 0, right: width, bottom: height };
+    }
+    b
+}
+
+fn current_areas(vx: i32, vy: i32) -> Vec<RECT> {
+    let mut monitors = super::wall::monitors(vx, vy);
+    monitors.sort_by_key(|m| (m.left, m.top) != (-vx, -vy));
+    monitors.iter().map(|m| work_area(*m, (vx, vy))).collect()
+}
+
+fn same_rect(a: RECT, b: RECT) -> bool {
+    (a.left, a.top, a.right, a.bottom) == (b.left, b.top, b.right, b.bottom)
+}
+
+fn placement_matches(last: &[RECT], now: &[RECT], actual: RECT, width: i32, height: i32) -> bool {
+    last.len() == now.len() && last.iter().zip(now).all(|(&a, &b)| same_rect(a, b))
+        && same_rect(work_bounds(now, width, height), actual)
+}
+
+// Keep the bounding window and the native ListView's individual placement areas in sync.
+// A shared top inset alone cannot represent a left bar next to a bottom bar.
+pub fn place_list(list: HWND) {
+    let (vx, vy, width, height) = virt();
+    let mut areas = current_areas(vx, vy);
+    LAST_WORK_AREAS.with_borrow_mut(|last| last.clone_from(&areas));
+    let b = work_bounds(&areas, width, height);
+    LIST_OFFSET.set((b.left, b.top));
+    unsafe { MoveWindow(list, b.left, b.top, b.right - b.left, b.bottom - b.top, 1) };
+    for a in &mut areas {
+        a.left -= b.left;
+        a.right -= b.left;
+        a.top -= b.top;
+        a.bottom -= b.top;
+    }
+    if !areas.is_empty() && areas.len() <= 16 {
+        put(list, LVM_SETWORKAREAS, areas.len(), areas.as_ptr() as isize);
+    }
+}
+
+pub fn work_area_changed() { CHECK_WORK_AREA.set(true); }
+
+pub fn check_work_area(list: HWND) {
+    if list.is_null() || DRAG_FROM.get().is_some() || RENAMING.load(Relaxed) { return; }
+    // The bar can finish resizing after the last display notification. The grid pitch
+    // may already be correct while the native list still clips the last row of labels.
+    if !CHECK_WORK_AREA.get() {
+        let (vx, vy, width, height) = virt();
+        let areas = current_areas(vx, vy);
+        let mut r = RECT::default();
+        if areas.is_empty() || unsafe { GetWindowRect(list, &mut r) } == 0 { return; }
+        let actual = RECT { left: r.left - vx, top: r.top - vy, right: r.right - vx, bottom: r.bottom - vy };
+        if LAST_WORK_AREAS.with_borrow(|last| placement_matches(last, &areas, actual, width, height)) { return; }
+    }
+    CHECK_WORK_AREA.set(false);
+    super::place_desk_list(list);
+}
+
+#[test]
+fn late_bar_resize_recovers_even_if_the_grid_pitch_or_union_is_unchanged() {
+    let old = RECT { left: 0, top: 0, right: 1920, bottom: 984 };
+    let new = RECT { bottom: 1032, ..old };
+    assert!(!placement_matches(&[old], &[new], old, 1920, 1080));
+    assert!(!placement_matches(&[new], &[new], old, 1920, 1080));
+    assert!(placement_matches(&[new], &[new], new, 1920, 1080));
+    let right = RECT { left: 1920, top: 0, right: 4480, bottom: 1440 };
+    let union = RECT { left: 0, ..right };
+    assert!(!placement_matches(&[old, right], &[new, right], union, 4480, 1440));
+    assert!(placement_matches(&[new, right], &[new, right], union, 4480, 1440));
+    for moved in [RECT { top: 48, ..new }, RECT { left: 48, ..new }, RECT { right: 1872, ..new }] {
+        assert!(!placement_matches(&[new], &[moved], new, 1920, 1080));
+        assert!(placement_matches(&[moved], &[moved], moved, 1920, 1080));
+    }
+}
+
+#[test]
+fn reserve_each_monitor_edge_before_native_placement() {
+    let r = |left, top, right, bottom| RECT { left, top, right, bottom };
+    let bounds = |v: &[RECT]| {
+        let b = work_bounds(v, 4480, 1440);
+        (b.left, b.top, b.right, b.bottom)
+    };
+    for edges in [(0,48,4480,1440), (0,0,4480,1392), (48,0,4480,1440), (0,0,4432,1440)] {
+        let (l,t,x,y) = edges;
+        assert_eq!(bounds(&[r(l,t,x,y)]), edges);
+    }
+    assert_eq!(bounds(&[r(0,48,1920,1080), r(1920,48,4480,1440)]), (0,48,4480,1440));
+    assert_eq!(bounds(&[r(60,0,1920,1080), r(1920,72,4480,1440)]), (60,0,4480,1440));
+    assert_eq!(bounds(&[r(0,0,1920,1080), r(1920,48,4480,1440)]), (0,0,4480,1440));
+    assert_eq!(bounds(&[]), (0,0,4480,1440));
+    assert_eq!(bounds(&[r(0,0,1920,1080)]), (0,0,1920,1080));
+}
+

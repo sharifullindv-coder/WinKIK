@@ -1,0 +1,300 @@
+//! rust-explorer: the command line and handing a folder to an open window.
+//! (split out of main.rs; shares its items through `super::*`).
+
+use super::*;
+
+pub(crate) mod start_dir;
+mod select;
+pub(crate) use select::{drain_pending_select, on_select_msg, on_tab_select, select_row, shell_select};
+
+const FORWARDED: &str = "--wr-session-child";
+
+/// Keep ordinary folder windows free of admin rights. A process launched from an elevated shell
+/// may otherwise start chat clients with elevated rights as well.
+/// With UAC off there is no non-elevated session token to borrow: the window then opens in this
+/// process, as it does for Windows' own Explorer.
+/// Return true whenever this process must stop, even if the handoff failed.
+pub(super) fn stop_for_forwarding() -> bool {
+    match forward_file_window_with(
+        admin_membership(),
+        winrust_common::launch::uac_disabled() || winrust_common::launch::all_session_donors_elevated(),
+        winrust_common::launch::args().skip(1),
+        |args| {
+        env::current_exe().is_ok_and(|exe| winrust_common::launch::executable_args(&exe, args))
+        },
+    ) {
+        Forward::Continue => false,
+        Forward::Launched => true,
+        Forward::Failed => {
+            crate::actions::warn(ptr::null_mut(), tr!("rust_explorer.could_not_open_the_folder_without_elevat"));
+            true
+        }
+    }
+}
+
+/// Query the enabled Administrators SID, as IsUserAnAdmin (used by the session-user launcher) does.
+/// The runas basic-user fallback can have TokenElevation=true but a deny-only Administrators SID.
+/// A query error is not evidence that the process is safe to continue.
+fn admin_membership() -> Option<bool> {
+    use windows_sys::Win32::Security::{CheckTokenMembership, CreateWellKnownSid, WinBuiltinAdministratorsSid, SECURITY_MAX_SID_SIZE};
+    let mut sid = [0u32; (SECURITY_MAX_SID_SIZE as usize).div_ceil(4)];
+    let mut size = std::mem::size_of_val(&sid) as u32;
+    let mut member = 0;
+    unsafe {
+        if CreateWellKnownSid(WinBuiltinAdministratorsSid, ptr::null_mut(), sid.as_mut_ptr().cast(), &mut size) == 0
+            || CheckTokenMembership(ptr::null_mut(), sid.as_mut_ptr().cast(), &mut member) == 0 {
+            return None;
+        }
+    }
+    Some(member != 0)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Forward { Continue, Launched, Failed }
+
+fn forward_file_window_with(admin: Option<bool>, elevated_desktop: bool, args: impl Iterator<Item = String>, launch: impl FnOnce(&[&str]) -> bool) -> Forward {
+    match admin {
+        Some(false) => return Forward::Continue,
+        None => return Forward::Failed,
+        Some(true) => {}
+    }
+    // UAC off, or an administrator account that is never filtered: every session token is elevated and the forwarded
+    // child keeps admin rights (#3769), so it would stop at the mark below. Open the folder in this process, as Windows'
+    // Explorer does there. With a non-elevated session donor keep forwarding even when the launch fails: the basic-user
+    // fallback still applies then.
+    if elevated_desktop { return Forward::Continue; }
+    let args: Vec<_> = args.collect();
+    // A marked child that still has admin rights must neither keep running nor retry the handoff.
+    if args.last().is_some_and(|a| a == FORWARDED) { return Forward::Failed; }
+    let mut refs: Vec<_> = args.iter().map(String::as_str).collect();
+    refs.push(FORWARDED);
+    if launch(&refs) { Forward::Launched } else { Forward::Failed }
+}
+
+/// Command line -> (folder to open, file to select there). Understands `/select,"C:\a\b.txt"` (what browsers and other
+/// apps pass for "show in folder"), a plain folder, or a plain file path (its folder, file selected).
+pub(super) fn start_target() -> (PathBuf, Option<String>) {
+    parse_start_target_with(start_args(), &start_dir::default_start_dir())
+}
+
+fn start_args() -> impl Iterator<Item = String> { winrust_common::launch::args().skip(1).filter(|a| a != FORWARDED) }
+
+/// The path on the command line as it stands: whether it is a file or a folder is not asked, a disk may take long to tell.
+pub(super) fn start_path() -> PathBuf { parse_start_path_with(start_args(), &start_dir::loading_start_dir()).0 }
+
+/// The path, and whether it is to be selected in its folder.
+fn parse_start_path_with(args: impl Iterator<Item = String>, default_dir: &Path) -> (PathBuf, bool) {
+    let mut explicit_select = false;
+    let mut rest: Vec<String> = Vec::new();
+    for raw in args.filter(|arg| arg != "--new-window") {
+        if !rest.is_empty() {
+            let t = raw.trim().trim_matches('"');
+            if !t.is_empty() {
+                rest.push(t.to_string());
+            }
+            continue;
+        }
+        let mut s = raw.trim();
+        loop {
+            let low = s.to_ascii_lowercase();
+            if let Some(after) = low
+                .strip_prefix("/n,")
+                .or_else(|| low.strip_prefix("/e,"))
+                .or_else(|| low.strip_prefix("/separate,"))
+                .or_else(|| low.strip_prefix("/reuse,"))
+            {
+                let cut = s.len() - after.len();
+                s = s[cut..].trim_start();
+                continue;
+            }
+            if matches!(low.as_str(), "/n" | "/e" | "/separate" | "/reuse") {
+                s = "";
+                break;
+            }
+            if low.starts_with("/select,") || low.starts_with("--select,") || low.starts_with("--select=") {
+                explicit_select = true;
+                s = s.get(if low.starts_with("/select,") { 8 } else { 9 }..).unwrap_or("").trim_start();
+                break;
+            }
+            if matches!(low.as_str(), "/select" | "--select") {
+                explicit_select = true;
+                s = "";
+                break;
+            }
+            if let Some(after) = low.strip_prefix("/root,") {
+                let cut = s.len() - after.len();
+                s = s[cut..].trim_start();
+                break;
+            }
+            break;
+        }
+        let clean = s.trim_matches('"');
+        if !clean.is_empty() {
+            rest.push(clean.to_string());
+        }
+    }
+    let p = normalize_launch_path(&rest.join(" "));
+    if p.as_os_str().is_empty() { (default_dir.to_path_buf(), false) } else { (p, explicit_select) }
+}
+
+#[cfg(test)]
+pub(super) fn parse_start_target(args: impl Iterator<Item = String>) -> (PathBuf, Option<String>) {
+    parse_start_target_with(args, Path::new(start_dir::DEFAULT_DIR))
+}
+
+pub(super) fn parse_start_target_with(args: impl Iterator<Item = String>, default_dir: &Path) -> (PathBuf, Option<String>) {
+    let (p, explicit_select) = parse_start_path_with(args, default_dir);
+    if explicit_select {
+        if let (Some(d), Some(name)) = (p.parent(), p.file_name()) {
+            return (d.to_path_buf(), Some(name.to_string_lossy().into_owned()));
+        }
+        return (p, None);
+    }
+    if this_pc(&p) || is_home(&p) {
+        return (p, None);
+    }
+    // a .zip is an archive, opened like a folder: the archive itself, not its folder with the file selected (#1788)
+    if jobs::is_archive(&p) && p.is_file() {
+        return (p, None);
+    }
+    match (p.is_file(), p.parent()) {
+        (true, Some(d)) => (d.to_path_buf(), p.file_name().map(|n| n.to_string_lossy().into_owned())),
+        _ => (p, None),
+    }
+}
+
+pub(super) fn normalize_launch_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim().trim_matches('"');
+    let without_sep = trimmed.trim_end_matches(['\\', '/']);
+    if without_sep.strip_prefix(r"\\?\").unwrap_or(without_sep).as_bytes().get(1..) == Some(b":") {
+        PathBuf::from(format!("{without_sep}\\"))
+    } else if !without_sep.is_empty() {
+        PathBuf::from(without_sep)
+    } else {
+        PathBuf::from(trimmed)
+    }
+}
+
+pub(super) fn parse_tab(s: &str) -> Option<(PathBuf, Option<String>)> {
+    let (dir, name) = s.split_once('\0')?;
+    (!dir.is_empty()).then(|| (dir.into(), (!name.is_empty()).then(|| name.to_string())))
+}
+
+/// Hands `dir` to the open window as a new tab, with `name` selected there if given;
+/// false = there is no open window, or it does not answer.
+pub(super) fn give_selection_to_open_window(dir: &std::path::Path, name: Option<&str>) -> bool {
+    use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
+    let dir = dir.to_path_buf();
+    let dir = if no_folder(&dir) || sh::is_portable(&dir) { dir } else { std::path::absolute(&dir).unwrap_or(dir) };
+    let text = w(&format!("{}\0{}", dir.display(), name.unwrap_or_default()));
+    unsafe {
+        let open = FindWindowW(w("WinKIKExplorer").as_ptr(), ptr::null());
+        if open.is_null() { return false; }
+        let mut pid = 0;
+        GetWindowThreadProcessId(open, &mut pid);
+        AllowSetForegroundWindow(pid);
+        let c = COPYDATASTRUCT { dwData: TAB_MAGIC, cbData: (text.len() * 2) as u32, lpData: text.as_ptr() as *mut _ };
+        let mut r = 0usize;
+        SendMessageTimeoutW(open, WM_COPYDATA, 0, &c as *const _ as isize, SMTO_ABORTIFHUNG, 3000, &mut r) != 0 && r == 1
+    }
+}
+
+static TRANSIENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Hands this start's folder to the open window. When the shell started us as the folder's handler for
+/// `SHOpenFolderAndSelectItems`, it waits ~20 s for a window of this process to call `SelectItem`: stay as a
+/// stand-in until the file selection arrives, instead of exiting immediately and losing it.
+pub(super) fn hand_over_start() -> bool {
+    let (dir, name) = window_target();
+    if !give_selection_to_open_window(&dir, name.as_deref()) { return false; }
+    if name.is_none() && !no_folder(&dir) && !sh::is_portable(&dir) { wait_select(&dir); }
+    true
+}
+
+fn wait_select(dir: &Path) {
+    use std::sync::atomic::Ordering;
+    TRANSIENT.store(true, Ordering::Relaxed);
+    sh::init();
+    // hidden so the shell can find our stand-in without disturbing the real window in front
+    let (cls, title) = (w("STATIC"), w(""));
+    let h = unsafe { CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, cls.as_ptr(), title.as_ptr(), WS_POPUP, 0, 0, 0, 0, 0 as _, 0 as _, 0 as _, ptr::null()) };
+    if h.is_null() { return; }
+    shellwin::register_transient(h as isize, dir);
+    unsafe { SetTimer(h, 1, 22_000, None); }
+    let mut msg: MSG = unsafe { std::mem::zeroed() };
+    while winrust_common::msg::next(&mut msg) {
+        if msg.message == WM_TIMER && msg.wParam == 1 { break; }
+        unsafe { DispatchMessageW(&msg); }
+    }
+    shellwin::revoke();
+}
+
+/// A stand-in's `SelectItem`: deliver the file to the open window, or start a window on it.
+pub(super) fn on_resident_select(path: &Path, dir: &str) -> windows::core::Result<()> {
+    use std::{os::windows::process::CommandExt, sync::atomic::Ordering};
+    if TRANSIENT.load(Ordering::Relaxed) {
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from(dir));
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        give_selection_to_open_window(&parent, Some(&name));
+        unsafe { PostQuitMessage(0); }
+        return Ok(());
+    }
+    let exe = std::env::current_exe().map_err(|_| windows::Win32::Foundation::E_FAIL)?;
+    std::process::Command::new(exe).raw_arg(format!("/select,\"{}\"", path.display())).spawn().map_err(|_| windows::Win32::Foundation::E_FAIL)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod forward_tests {
+    use super::*;
+
+    #[test]
+    fn actual_membership_agrees_with_launcher_predicate() {
+        assert_eq!(admin_membership(), Some(unsafe { IsUserAnAdmin() != 0 }));
+    }
+
+    #[test]
+    fn normal_process_continues_without_relaunching() {
+        assert_eq!(forward_file_window_with(Some(false), false, std::iter::empty(), |_| panic!("unexpected relaunch")), Forward::Continue);
+    }
+
+    #[test]
+    fn restricted_basic_user_child_continues_without_relaunching() {
+        // High integrity/TokenElevation=true does not make a deny-only Administrators SID a member.
+        assert_eq!(forward_file_window_with(Some(false), false, [FORWARDED.to_string()].into_iter(), |_| panic!("unexpected relaunch")), Forward::Continue);
+    }
+
+    #[test]
+    fn unknown_admin_membership_stops_without_relaunching() {
+        assert_eq!(forward_file_window_with(None, false, std::iter::empty(), |_| panic!("unexpected relaunch")), Forward::Failed);
+    }
+
+    #[test]
+    fn elevated_process_stops_after_forwarding_arguments() {
+        let args = [r"C:\測試 folder", "--new-window"];
+        assert_eq!(forward_file_window_with(Some(true), false, args.into_iter().map(String::from), |args| {
+            assert_eq!(args, [r"C:\測試 folder", "--new-window", FORWARDED]);
+            true
+        }), Forward::Launched);
+    }
+
+    #[test]
+    fn failed_relaunch_is_not_permission_to_continue() {
+        assert_eq!(forward_file_window_with(Some(true), false, std::iter::empty(), |_| false), Forward::Failed);
+    }
+
+    #[test]
+    fn still_admin_child_stops_without_relaunching_again() {
+        assert_eq!(forward_file_window_with(Some(true), false, [FORWARDED.to_string()].into_iter(), |_| panic!("unexpected relaunch")), Forward::Failed);
+    }
+
+    #[test]
+    fn elevated_desktop_opens_the_folder_in_the_elevated_process() {
+        // No non-elevated token exists with UAC off (#3492) or under an unfiltered administrator account: a forwarded
+        // child would be admin again and stop at the mark.
+        assert_eq!(forward_file_window_with(Some(true), true, std::iter::empty(), |_| panic!("unexpected relaunch")), Forward::Continue);
+        assert_eq!(forward_file_window_with(Some(true), true, [FORWARDED.to_string()].into_iter(), |_| panic!("unexpected relaunch")), Forward::Continue);
+    }
+}
