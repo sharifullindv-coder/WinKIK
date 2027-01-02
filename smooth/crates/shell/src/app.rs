@@ -126,6 +126,7 @@ pub enum Tick {
     Reread,
     /// Is there a new version?
     Update,
+    AutoInstall,
     /// What an update has left behind can go.
     Clean,
     Save,
@@ -341,7 +342,9 @@ pub struct App {
     reached: Vec<isize>,
     /// The screen where the pointer called the bar back.
     pub revealed: Option<isize>,
+    /// True only when the shell yields its shortcuts and input to a game.
     pub game: bool,
+    playing_game: bool,
     /// Windows is in Xbox mode, which has no place for a taskbar.
     xbox: bool,
     /// The taskbar of Explorer that knows of us.
@@ -528,6 +531,7 @@ impl App {
             reached: vec![],
             revealed: None,
             game: false,
+            playing_game: false,
             xbox: false,
             explorer: taskbar::main_bar(),
             rooms: taskbar::Rooms::now(),
@@ -1119,6 +1123,7 @@ impl App {
                     self.after(Tick::Agents, self.pause());
                 }
             }
+            Tick::AutoInstall => self.start_update(true),
             Tick::Update => {
                 if self.st.cfg.general.updates {
                     if !self.st.update.busy() {
@@ -1547,7 +1552,7 @@ impl App {
             None => st.cover = None,
         }
         // Whoever points at the pill sees the song, and it is not to jump under the pointer.
-        if let Some(d) = st.song_news(t.as_ref()).filter(|_| st.keys.is_none()) {
+        if let Some(d) = st.song_news(t.as_ref(), self.playing_game).filter(|_| st.keys.is_none()) {
             st.song_until = Some(Instant::now() + d);
             for s in &self.screens {
                 s.land(Island::Pill, self.motion);
@@ -1890,6 +1895,15 @@ impl App {
             // Not at once, as many write in pieces.
             Msg::MoreLimits => self.after(Tick::Limits, 1000),
             Msg::Release(a) => self.newest(a),
+            Msg::AutoPackage(r, b) => {
+                // The download may have taken long enough to enter a game or switch updates off.
+                if self.auto_allowed(r.version) && !self.defer_update() {
+                    crate::update::install_verified(&self.link, r, b);
+                } else {
+                    self.st.update.stage = Stage::Rest;
+                    self.dirty |= topic::UPDATE;
+                }
+            }
             Msg::Fetched(v) => {
                 if st.update.busy() {
                     st.update.stage = Stage::Fetching(v);
@@ -2236,8 +2250,7 @@ impl App {
     }
     /// Something other than the keys has changed the volume, and Windows is about to say so.
     fn instead_of_bubble(&mut self) {
-        // Whoever leaves the volume keys to Windows wants its bubble, and in a game nothing of ours is in the way.
-        if keys::VOLUME.load(Relaxed) && !self.game {
+        if keys::VOLUME.load(Relaxed) && self.visible && !self.screens.is_empty() {
             wins::hide_bubble(self.bubble.0);
             self.volume_shown();
         }
@@ -2252,7 +2265,8 @@ impl App {
         let alt_tab = !self.run.trial && g.alt_tab;
         keys::ALT_TAB.store(alt_tab, Relaxed);
         keys::SAME_APP.store(alt_tab && self.st.cfg.switcher.same_app, Relaxed);
-        keys::VOLUME.store(on && g.media_keys, Relaxed);
+        let volume = !self.run.trial && g.media_keys;
+        keys::VOLUME.store(volume, Relaxed);
         // The list of Windows does the job when ours has nothing to show.
         let clips = g.clips_key && self.st.cfg.feeds.clipboard;
         keys::CLIPS.store(on && clips, Relaxed);
@@ -2260,7 +2274,7 @@ impl App {
         keys::NOTES.store(on && self.st.cfg.home.notifications, Relaxed);
         let locks = self.st.cfg.pill.changes;
         keys::LOCKS.store(on && locks, Relaxed);
-        if win_only || alt_tab || on && (g.win_key || g.media_keys || clips || locks) {
+        if win_only || alt_tab || volume || on && (g.win_key || clips || locks) {
             keys::start(self.link.post(Msg::Key));
         } else {
             keys::stop();
@@ -2469,7 +2483,7 @@ impl App {
     pub fn look_around(&mut self) {
         let foreground = wins::foreground();
         // Start takes focus from the game. Keep checking the window it will return to.
-        let front = if self.game && self.panel().is_some() && self.before != 0 && self.screens.iter().any(|s| s.input == foreground) { self.before } else { foreground };
+        let front = if self.playing_game && self.panel().is_some() && self.before != 0 && self.screens.iter().any(|s| s.input == foreground) { self.before } else { foreground };
         let mut covered: Vec<isize> = vec![];
         let behind = wins::behind_desktop();
         let scaled = wins::scaled();
@@ -2501,13 +2515,16 @@ impl App {
             let large = || wins::fullscreen(front).is_some() || scaled.contains(&wins::monitor_of(front));
             self.xbox || known && large() || wins::game_running()
         };
-        let front_is_shell_overlay = self.game && !front_is_game && wins::shell_overlay(front);
-        let game = step_aside_game(self.st.cfg.games.step_aside, self.game, !covered.is_empty(), front_is_game, front_is_shell_overlay);
+        let front_is_shell_overlay = self.playing_game && !front_is_game && wins::shell_overlay(front);
+        self.playing_game = game_active(self.playing_game, !covered.is_empty(), front_is_game, front_is_shell_overlay);
+        let game = self.playing_game && self.st.cfg.games.step_aside;
         let changed = game != self.game;
         if changed {
             self.game = game;
             if game {
-                self.close(false);
+                if !matches!(self.panel(), Some(What::Settings(_))) {
+                    self.close(false);
+                }
                 self.take_keys();
             } else {
                 self.take_over();
@@ -2533,10 +2550,6 @@ impl App {
         if self.game || changed || moved {
             self.leave_to_game();
         }
-        // The settings stay open next to other windows, but not on top of a video.
-        if self.shown.panel.as_ref().is_some_and(|p| matches!(p.what, What::Settings(_)) && self.covered.contains(&p.monitor) && wins::fullscreen(front) == Some(p.monitor)) {
-            self.close(false);
-        }
         self.aside();
     }
     /// Show as much of the bar on each screen as is wanted there.
@@ -2548,7 +2561,8 @@ impl App {
                 self.dirty |= topic::CLOCK;
             }
             let s = &self.screens[n];
-            let away = full || self.st.hide_on(id) == Hide::Always || self.reached.contains(&id);
+            let keep_dock = full && self.playing_game && !self.st.cfg.games.step_aside;
+            let away = !keep_dock && (full || self.st.hide_on(id) == Hide::Always || self.reached.contains(&id));
             // It does not leave from under the pointer, except for something that is full screen.
             if away && !full && s.side == Side::Here && self.revealed.is_none() && self.near(s) {
                 self.revealed = Some(id);
@@ -2557,18 +2571,18 @@ impl App {
             // As the taskbar of Windows does, until somebody has looked.
             let called = away && !full && self.st.cfg.bar.on_alert && self.st.alerts(id) && !self.quiet();
             let s = &self.screens[n];
-            let panel = self.shown.panel.as_ref().filter(|p| p.monitor == id).map(|p| in_the_middle(&p.what));
+            let panel = self.shown.panel.as_ref().filter(|p| p.monitor == id).map(|p| &p.what);
             let cargo = self.shown.cargo.as_ref().is_some_and(|c| s.concerns(c)) || self.taking.as_ref().is_some_and(|t| s.touches(t.size, t.at));
             let menu = self.shown.menu.as_ref().is_some_and(|p| p.monitor == id);
             // A screenshot preview can float above the pill while the other islands stay hidden.
-            let shot = panel.is_some() && self.panel() == Some(&What::Shot);
+            let shot = panel == Some(&What::Shot);
             // Nor does the pill, while it is pointed at.
             let pointed = s.side == Side::Pill && matches!(self.hover, Some((w, Slot::Bar(Island::Pill), _)) if w == s.input);
             let side = Side::of(Scene {
                 away,
                 revealed: self.revealed == Some(id),
-                used: called || panel == Some(false) && !shot || panel.is_none() && menu,
-                middle: panel == Some(true) || cargo || s.card(&self.st).is_some() || self.shown.picker.as_ref().is_some_and(|p| p.monitor == id),
+                used: called || panel_uses_dock(panel, menu),
+                middle: panel.is_some_and(in_the_middle) || cargo || s.card(&self.st).is_some() || self.shown.picker.as_ref().is_some_and(|p| p.monitor == id),
                 news: pointed || shot || self.news(id, full),
             });
             if s.side != side {
@@ -2581,20 +2595,20 @@ impl App {
             }
         }
     }
-    /// Has the pill something to say that is worth coming out for? Over a video only the volume and the brightness are,
-    /// unless notifications are wanted there too.
+    /// Full-screen games can announce music without enabling private notifications over video.
     fn news(&self, monitor: isize, full: bool) -> bool {
         let (st, now) = (&self.st, Instant::now());
         let secs = Duration::from_secs(st.cfg.alerts.seconds as u64);
         // A code is offered for longer than anyone wants the pill in the way.
         let code = st.code.as_ref().is_some_and(|c| c.until > now && (c.copied || c.until - now + secs > CODE));
         let shot = st.shot.is_some_and(|s| s.until > now) || st.hint.as_ref().is_some_and(|h| h.until > now);
-        let song = st.music().is_some() && st.song_until.is_some_and(|t| t > now);
+        let song = st.song_until.is_some_and(|t| t > now) && st.pill(monitor) == Pill::Media;
         let typing = st.keyboard_until.is_some_and(|t| t > now);
         let level = [st.volume_until, st.light.map(|l| l.1)].into_iter().flatten().any(|t| t > now);
         let toast = st.cfg.alerts.card == Corner::Off && st.toast.as_ref().is_some_and(|t| t.until > now);
         let told = st.tells(monitor) && (code || toast);
-        level || (!full || st.cfg.alerts.over_full) && told || !full && (shot || song || typing)
+        let announce = if full { self.playing_game && st.cfg.games.show_tracks } else { st.cfg.home.new_songs };
+        level || (!full || st.cfg.alerts.over_full) && told || !full && (shot || typing) || song && announce
     }
     /// Where the pointer is on the desktop, or where a finger was a moment ago. Automatic checks only pretend to have one.
     pub fn pointer(&self) -> (i32, i32) {
@@ -3381,6 +3395,26 @@ impl App {
             t.until += Duration::from_secs(6);
         }
     }
+    fn auto_allowed(&self, version: Version) -> bool {
+        self.st.cfg.general.auto_update && !self.run.trial && !self.run.hands_off && self.memory.blocked != version.to_string()
+    }
+    fn defer_update(&mut self) -> bool {
+        if self.playing_game || !self.covered.is_empty() || self.panel().is_some() || self.shown.menu.is_some() || !self.visible || self.quiet() {
+            self.later(Tick::AutoInstall, 60_000);
+            return true;
+        }
+        false
+    }
+    pub fn start_update(&mut self, automatic: bool) {
+        let Some(r) = self.st.update.newer().cloned() else { return };
+        if self.st.update.busy() || automatic && (!self.auto_allowed(r.version) || self.defer_update()) {
+            return;
+        }
+        self.cancel(Tick::AutoInstall);
+        self.st.update.stage = Stage::Fetching(0.0);
+        self.dirty |= topic::UPDATE;
+        crate::update::fetch(&self.link, r, self.run.trial, automatic);
+    }
     pub fn look_for_update(&mut self) {
         if !self.st.update.busy() {
             self.st.update.stage = Stage::Looking;
@@ -3401,17 +3435,29 @@ impl App {
         u.stage = Stage::Rest;
         match a {
             Answer::Newest(r) => (u.release, u.looked) = (Some(r), Some(util::local_now())),
-            Answer::Nothing => u.looked = Some(util::local_now()),
+            Answer::Nothing => {
+                u.release = None;
+                u.looked = None;
+                if asked {
+                    u.stage = Stage::Failed(tr("No compatible release found").into());
+                }
+            }
             Answer::Silence => {
                 if asked {
                     u.stage = Stage::Failed(tr("GitHub does not answer").into());
                 }
+                self.dirty |= topic::UPDATE;
                 self.later(Tick::Update, 30 * 60_000);
+                return;
             }
         }
         self.dirty |= topic::UPDATE;
         // Told once for each version, and not while somebody wants quiet. A later look tells it then.
         let Some(v) = self.st.update.newer().map(|r| r.version) else { return };
+        if self.auto_allowed(v) {
+            self.start_update(true);
+            return;
+        }
         let looking = asked || matches!(self.panel(), Some(What::Update));
         if (looking || !self.quiet() && !self.game) && self.memory.tell(v) {
             let _ = store::save(&crate::update::memory_file(), &self.memory);
@@ -3521,7 +3567,7 @@ impl App {
             let keys = (g.win_key, c.search.windows_start, g.alt_tab, g.media_keys, g.clips_key && c.feeds.clipboard, g.search_key);
             (hides, g.replace_taskbar, keys, c.home.notifications, c.bar.reserve_space, c.bar.hide, c.bar.backing)
         };
-        if g(&was) != g(&now) {
+        if g(&was) != g(&now) || was.games != now.games {
             self.take_over();
             self.look_around();
         } else if was.pill.changes != now.pill.changes {
@@ -3588,7 +3634,10 @@ impl App {
             self.watch_sources();
             self.after(Tick::Limits, 0);
         }
-        if now.general.updates && !was.general.updates {
+        if !now.general.auto_update {
+            self.cancel(Tick::AutoInstall);
+        }
+        if now.general.updates && (!was.general.updates || now.general.auto_update && !was.general.auto_update) {
             self.look_for_update();
         }
         if was.feeds.github != now.feeds.github {
@@ -3731,12 +3780,19 @@ impl App {
     }
 }
 
-/// Whether Smooth should step aside for a game.
-/// While already stepped aside, keep hands off as long as a native Windows shell overlay (Start
-/// menu, Search, Task View) holds foreground focus so a second `Win` press closes the native menu
-/// instead of opening Smooth's bar and Start menu underneath it.
-fn step_aside_game(enabled: bool, was_game: bool, covered: bool, front_is_game: bool, front_is_shell_overlay: bool) -> bool {
-    enabled && (covered && front_is_game || was_game && front_is_shell_overlay)
+fn panel_uses_dock(panel: Option<&What>, menu: bool) -> bool {
+    match panel {
+        Some(What::Settings(_)) => true,
+        Some(What::Shot) => false,
+        Some(what) => !in_the_middle(what),
+        None => menu,
+    }
+}
+
+/// Native Start can briefly cover or minimise the game. Keep tracking it independently
+/// of whether the user wants the dock to remain visible.
+fn game_active(was_game: bool, covered: bool, front_is_game: bool, front_is_shell_overlay: bool) -> bool {
+    covered && front_is_game || was_game && front_is_shell_overlay
 }
 
 /// Does a game have this screen? One that is not seen on any may have them all.
@@ -3769,6 +3825,14 @@ fn active_levels(listening: bool, playing: bool, incoming: [f32; os::audio::BAND
 mod tests {
     use super::*;
 
+    #[test]
+    fn settings_keep_the_dock_until_dismissed() {
+        for page in Page::ALL {
+            assert!(panel_uses_dock(Some(&What::Settings(page)), false));
+        }
+        assert!(!panel_uses_dock(None, false));
+        assert!(!panel_uses_dock(Some(&What::Switcher), false));
+    }
     #[test]
     fn a_bar_next_to_a_game_is_still_measured() {
         assert_eq!(measure_every(true, false, true, 30), Some(5000));
@@ -3808,20 +3872,17 @@ mod tests {
     #[test]
     fn step_aside_survives_native_start_menu_until_focus_leaves() {
         // Enter game mode when a fullscreen game covers a screen.
-        assert!(step_aside_game(true, false, true, true, false));
+        assert!(game_active(false, true, true, false));
         // Native Start opens over a borderless fullscreen game (still covered) -> stay stepped aside.
-        assert!(step_aside_game(true, true, true, false, true));
+        assert!(game_active(true, true, false, true));
         // Native Start opens after an exclusive fullscreen game minimizes (not covered) -> stay stepped aside.
-        assert!(step_aside_game(true, true, false, false, true));
+        assert!(game_active(true, false, false, true));
         // Focus leaves native Start for the desktop or a regular app -> exit game mode.
-        assert!(!step_aside_game(true, true, false, false, false));
-        assert!(!step_aside_game(true, true, true, false, false));
+        assert!(!game_active(true, false, false, false));
+        assert!(!game_active(true, true, false, false));
         // Native Start opened outside a game (or over a non-game fullscreen video) -> never enter game mode.
-        assert!(!step_aside_game(true, false, false, false, true));
-        assert!(!step_aside_game(true, false, true, false, true));
-        // Disabling the setting exits game mode immediately even while native Start is open.
-        assert!(!step_aside_game(false, true, true, true, false));
-        assert!(!step_aside_game(false, true, true, false, true));
+        assert!(!game_active(false, false, false, true));
+        assert!(!game_active(false, true, false, true));
     }
     #[test]
     fn a_game_has_only_the_screens_it_covers() {

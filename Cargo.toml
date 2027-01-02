@@ -4,7 +4,7 @@ members = ["crates/winkik-core", "smooth/crates/*", "winrust/common", "winrust/p
 default-members = ["smooth/crates/shell", "winrust/plugins/rust-explorer"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.5"
 edition = "2021"
 rust-version = "1.90"
 license = "GPL-3.0-only"

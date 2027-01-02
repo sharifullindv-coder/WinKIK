@@ -327,6 +327,7 @@ pub fn island_name(i: Island) -> &'static str {
         Island::Github => "GitHub",
         Island::ScreenTime => tr("Screen time"),
         Island::Wallpaper => tr("Wallpaper"),
+        Island::Settings => tr("WinKIK settings"),
         Island::ShowDesktop => tr("Show desktop"),
     }
 }
@@ -343,6 +344,7 @@ fn keys_of(p: Page) -> &'static [&'static str] {
             "general.second_calendar",
             "general.replace_taskbar",
             "games.step_aside",
+            "games.show_tracks",
             "tools.task_manager",
             "tools.file_manager",
             "tools.settings",
@@ -483,7 +485,7 @@ fn keys_of(p: Page) -> &'static [&'static str] {
         Page::Ai => &["ai.t3", "ai.claude", "ai.codex", "ai.ask_claude", "ai.ask_codex", "ai.orca", "ai.number", "ai.both", "ai.count", "ai.detail", "ai.grouped", "ai.warn"],
         Page::Feeds => &["weather.units", "weather.air"],
         Page::Privacy => &["feeds.clipboard", "feeds.skip_secrets", "feeds.forget_days", "feeds.remember"],
-        Page::About => &["general.updates"],
+        Page::About => &["general.updates", "general.auto_update"],
     }
 }
 /// What starts over with a page and what that is called. With About it is everything that is on a page.
@@ -548,6 +550,7 @@ fn general(l: &mut List) {
     }
     l.switch(tr("Start with Windows"), "", st.autostart, Act::Autostart(!st.autostart));
     l.toggle(tr("Replace the taskbar"), tr("The Windows taskbar hides while this runs"), cfg.general.replace_taskbar, |c| c.general.replace_taskbar ^= true);
+    l.toggle(tr("Show tracks in games"), tr("Show the title when playback starts or the track changes"), cfg.games.show_tracks, |c| c.games.show_tracks ^= true);
     l.toggle(tr("Step aside for games"), tr("Hides the bar in full-screen games. Win and Alt+Tab follow your shortcut settings"), cfg.games.step_aside, |c| c.games.step_aside ^= true);
     stand_ins(l);
 }
@@ -573,6 +576,12 @@ fn look(l: &mut List) {
     if !own {
         l.note(tr("A contrast theme is switched on in Windows, so its colours are used here too."));
     } else {
+        let presets = [(tr("Normal"), Preset::System), ("Aurora", Preset::Aurora), ("Graphite", Preset::Graphite)];
+        l.pick(tr("Style presets"), "", &presets.map(|(name, preset)| {
+            let mut look = cfg.look.clone();
+            look.apply_preset(preset);
+            (name, cfg.look == look, Rc::new(move |c: &mut Config| c.look.apply_preset(preset)) as Change)
+        }));
         l.pick(tr("Theme"), "", picks!(cfg.look.theme, look.theme; tr("Dark") => Theme::Dark, tr("Light") => Theme::Light, tr("Like Windows") => Theme::Auto));
         if st.look.transparency {
             l.pick(
@@ -1375,7 +1384,14 @@ fn about(l: &mut List) {
         (Stage::Rest, None) if u.looked.is_some() => l.button(&title, &format!("{} · {}", tr("This is the newest version"), last()), tr("Look again"), Act::LookForUpdate),
         (Stage::Rest, None) => l.button(&title, "", tr("Look for a new one"), Act::LookForUpdate),
     }
-    l.toggle(tr("Look for new versions"), tr("Asks GitHub a few times a day; nothing is installed by itself"), cfg.general.updates, |c| c.general.updates ^= true);
+    l.toggle(tr("Look for new versions"), tr("Check GitHub every six hours"), cfg.general.updates, |c| {
+        c.general.updates ^= true;
+        c.general.auto_update &= c.general.updates;
+    });
+    l.toggle(tr("Automatically update WinKIK"), tr("Install stable releases and restart WinKIK outside games"), cfg.general.auto_update, |c| {
+        c.general.auto_update ^= true;
+        c.general.updates |= c.general.auto_update;
+    });
     l.note(tr("Free software under the GPL 3.0 licence. An independent project, not connected with Microsoft."));
     l.button(tr("Quit"), tr("The Windows taskbar comes back at once"), tr("Quit"), Act::Quit);
 }

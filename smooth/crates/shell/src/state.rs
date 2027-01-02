@@ -972,7 +972,7 @@ impl State {
             claude_ready: false,
             autostart: false,
             installed: false,
-            bundled_explorer: winkik_core::explorer_available(),
+            bundled_explorer: cfg!(winkik_bundle) || winkik_core::explorer_available(),
             settings_at: (0.0, 0.0),
         }
     }
@@ -1366,8 +1366,13 @@ impl State {
         !open && now.playing && !next.playing && now.app == next.app && (self.next_event().is_some() || !self.busy_agents().is_empty())
     }
     /// How long the pill shows what has become of the music, if that is news.
-    pub fn song_news(&self, next: Option<&os::media::Track>) -> Option<Duration> {
-        let (was, is) = (self.track.as_ref()?, next.filter(|t| self.cfg.home.new_songs && self.heard(t))?);
+    pub fn song_news(&self, next: Option<&os::media::Track>, game: bool) -> Option<Duration> {
+        let is = next.filter(|t| self.heard(t))?;
+        if game && self.cfg.games.show_tracks {
+            let changed = self.track.as_ref().is_none_or(|was| !was.playing || (&was.title, &was.artist, &was.app) != (&is.title, &is.artist, &is.app));
+            return (is.playing && changed).then_some(Duration::from_millis(2500));
+        }
+        let was = self.track.as_ref().filter(|_| self.cfg.home.new_songs)?;
         if (&was.title, &was.artist, &was.app) != (&is.title, &is.artist, &is.app) {
             is.playing.then_some(Duration::from_millis(2500))
         } else {
@@ -1745,14 +1750,20 @@ pub mod tests {
         let mut st = State::new(Config::default(), os::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None });
         let song = |title: &str, playing| os::media::Track { title: title.into(), ..track("a", playing) };
         let (a, b) = (song("One", true), song("Two", true));
-        assert!(st.song_news(Some(&a)).is_none(), "it was already playing when Smooth began");
+        assert!(st.song_news(Some(&a), false).is_none(), "it was already playing when Smooth began");
+        assert!(st.song_news(Some(&a), true).is_some());
         st.track = Some(a.clone());
-        assert!(st.song_news(Some(&b)).is_none(), "nobody asked for it");
+        assert!(st.song_news(Some(&b), true).is_some());
+        assert!(st.song_news(Some(&a), true).is_none());
+        assert!(st.song_news(Some(&song("One", false)), true).is_none());
+        st.cfg.games.show_tracks = false;
+        assert!(st.song_news(Some(&b), true).is_none());
+        assert!(st.song_news(Some(&b), false).is_none(), "nobody asked for it");
         st.cfg.home.new_songs = true;
-        assert!(st.song_news(Some(&b)).is_some() && st.song_news(Some(&song("One", false))).is_some());
-        assert!(st.song_news(Some(&a)).is_none() && st.song_news(None).is_none());
+        assert!(st.song_news(Some(&b), false).is_some() && st.song_news(Some(&song("One", false)), false).is_some());
+        assert!(st.song_news(Some(&a), false).is_none() && st.song_news(None, false).is_none());
         st.cfg.pill.quiet = vec!["a".into()];
-        assert!(st.song_news(Some(&b)).is_none(), "the pill leaves this player out");
+        assert!(st.song_news(Some(&b), false).is_none(), "the pill leaves this player out");
         st.cfg.pill.quiet.clear();
         st.timer = Some(Timer { ends: Instant::now(), total: 60, paused: None, focus: false });
         assert!(st.pill(0) == Pill::Timer);

@@ -58,12 +58,19 @@ pub fn look(link: &Link) {
 }
 
 /// Fetch it and put it in place. When that has worked, this program only has to end.
-pub fn fetch(link: &Link, r: Release, trial: bool) {
+pub fn fetch(link: &Link, r: Release, trial: bool, automatic: bool) {
     let link = link.clone();
     thread("update", move || {
-        let done = bytes(&link, &r).and_then(|b| replace(&exe(), &b, &r, trial));
-        link.send(Msg::Updated(done));
+        match bytes(&link, &r) {
+            Ok(b) if automatic => link.send(Msg::AutoPackage(r, b)),
+            Ok(b) => link.send(Msg::Updated(replace(&exe(), &b, &r, trial))),
+            Err(e) => link.send(Msg::Updated(Err(e))),
+        }
     });
+}
+pub fn install_verified(link: &Link, r: Release, b: Vec<u8>) {
+    let link = link.clone();
+    thread("update", move || link.send(Msg::Updated(replace(&exe(), &b, &r, false))));
 }
 fn bytes(link: &Link, r: &Release) -> Result<Vec<u8>, String> {
     let mut told = 0;

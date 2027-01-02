@@ -226,6 +226,7 @@ pub enum Island {
     Wallpaper,
     Tray,
     Desktops,
+    Settings,
     ShowDesktop,
 }
 
@@ -245,6 +246,7 @@ impl Island {
         Island::Wallpaper,
         Island::Tray,
         Island::Desktops,
+        Island::Settings,
         Island::ShowDesktop,
     ];
     /// Those that measure the computer.
@@ -429,6 +431,7 @@ pub struct General {
     pub welcomed: bool,
     /// Ask GitHub for new versions.
     pub updates: bool,
+    pub auto_update: bool,
 }
 
 /// Alt+Tab, unless it is left to Windows.
@@ -1033,6 +1036,7 @@ pub struct Alerts {
 #[serde(default)]
 pub struct Games {
     pub step_aside: bool,
+    pub show_tracks: bool,
     pub exes: Vec<String>,
 }
 
@@ -1103,7 +1107,34 @@ impl Default for General {
             second_calendar: Calendar::Off,
             welcomed: false,
             updates: false,
+            auto_update: false,
         }
+    }
+}
+/// Apply a starting point without replacing the user's font, accessibility or power preferences.
+#[derive(Clone, Copy)]
+pub enum Preset {
+    System,
+    Aurora,
+    Graphite,
+}
+impl Look {
+    pub fn apply_preset(&mut self, preset: Preset) {
+        let base = match preset {
+            Preset::System => Look::default(),
+            Preset::Aurora => Look {
+                theme: Theme::Dark, glass: Glass::Live, accent: "#a78bfa".into(), tint: 0.48,
+                border: Border::Clear, speed: MotionSpeed::Relaxed, ..Look::default()
+            },
+            Preset::Graphite => Look {
+                theme: Theme::Dark, glass: Glass::Solid, accent: "#7aa2f7".into(), tint: 0.92,
+                shadows: 40.0, corners: 45.0, style: MotionStyle::Calm, speed: MotionSpeed::Snappy, ..Look::default()
+            },
+        };
+        *self = Look {
+            font: self.font.clone(), animations: self.animations, saving: self.saving,
+            marquee: self.marquee, album_colour: self.album_colour, ..base
+        };
     }
 }
 impl Default for Look {
@@ -1299,7 +1330,7 @@ impl Default for Alerts {
 }
 impl Default for Games {
     fn default() -> Self {
-        Self { step_aside: true, exes: vec![] }
+        Self { step_aside: true, show_tracks: true, exes: vec![] }
     }
 }
 impl Default for Feeds {
@@ -1404,6 +1435,7 @@ impl Config {
         self.home.notifications || self.alerts.in_pill || self.alerts.codes
     }
     pub fn repair(&mut self) {
+        self.general.updates |= self.general.auto_update;
         // A language this version does not have, from a newer one or a typo, follows the system.
         if crate::i18n::find(&self.general.language).is_none() {
             self.general.language = crate::i18n::AUTO.into();
@@ -1491,6 +1523,24 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn winkik_settings_round_trip_and_presets_keep_user_preferences() {
+        let mut cfg = Config::parse("[general]\nupdates = true");
+        assert!(!cfg.general.auto_update && cfg.games.show_tracks);
+        cfg.general.auto_update = true;
+        cfg.games.show_tracks = false;
+        cfg.bar.put(Island::Settings, Some(Zone::Right));
+        cfg.look.animations = Animations::Off;
+        cfg.look.font = "Segoe UI".into();
+        for preset in [Preset::Graphite, Preset::Aurora, Preset::System] {
+            cfg.look.apply_preset(preset);
+            assert_eq!(cfg.look.animations, Animations::Off);
+            assert_eq!(cfg.look.font, "Segoe UI");
+            assert_eq!(Config::parse(&cfg.text().unwrap()), cfg);
+        }
+        assert_eq!(cfg.bar.zone(Island::Settings), Some(Zone::Right));
+        assert!(!Config::default().general.updates && !Config::default().general.auto_update);
+    }
     #[test]
     fn a_reset_touches_only_what_it_names() {
         let mut c = Config::default();

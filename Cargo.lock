@@ -597,7 +597,7 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "smooth-compose"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "smooth-motion",
  "smooth-shapes",
@@ -608,7 +608,7 @@ dependencies = [
 
 [[package]]
 name = "smooth-core"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "miniz_oxide",
  "serde",
@@ -619,11 +619,11 @@ dependencies = [
 
 [[package]]
 name = "smooth-motion"
-version = "0.1.0"
+version = "0.1.5"
 
 [[package]]
 name = "smooth-platform"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "smooth-core",
  "windows",
@@ -634,7 +634,7 @@ dependencies = [
 
 [[package]]
 name = "smooth-shapes"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "serde",
 ]
@@ -939,11 +939,11 @@ dependencies = [
 
 [[package]]
 name = "winkik-core"
-version = "0.1.0"
+version = "0.1.5"
 
 [[package]]
 name = "winkik-explorer"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "embed-resource",
  "sevenz-rust2",
@@ -957,7 +957,7 @@ dependencies = [
 
 [[package]]
 name = "winkik-shell"
-version = "0.1.0"
+version = "0.1.5"
 dependencies = [
  "serde_json",
  "smooth-compose",

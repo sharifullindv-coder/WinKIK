@@ -19,6 +19,34 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 type Done = windows::core::Result<()>;
 
+#[cfg(winkik_bundle)]
+const EXPLORER_BYTES: Option<&[u8]> = Some(include_bytes!(env!("WINKIK_EXPLORER")));
+#[cfg(not(winkik_bundle))]
+const EXPLORER_BYTES: Option<&[u8]> = None;
+
+fn unpack(dir: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    // A previous version may still have file operations in progress.
+    let hash = util::sha256(bytes);
+    if hash.is_empty() {
+        return Err(std::io::Error::other("Explorer SHA-256 unavailable"));
+    }
+    let target = dir.join("bin").join(hash).join(winkik_core::EXPLORER);
+    if !std::fs::read(&target).is_ok_and(|old| old == bytes) {
+        write_atomic(&target, bytes)?;
+    }
+    Ok(target)
+}
+
+pub fn prepare_explorer() -> Done {
+    if let Some(bytes) = EXPLORER_BYTES {
+        let dir = std::path::absolute(util::data_dir()).map_err(wrong)?;
+        winkik_core::use_embedded_explorer(unpack(&dir, bytes).map_err(wrong)?);
+    }
+    Ok(())
+}
+
+const PREFS: &str = r"Software\WinKIK";
+const START: &str = "StartWithWindows";
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 /// Task Manager's switch for it.
 const APPROVED: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
@@ -36,25 +64,42 @@ fn starts(entry: &str) -> bool {
     let there = |p: &str| Path::new(p).is_file();
     there(&smooth_core::removal::split(entry, there).0)
 }
+fn disabled() -> bool {
+    util::reg_bytes(HKEY_CURRENT_USER, APPROVED, APP).is_some_and(|b| b.first().is_some_and(|b| b & 1 != 0))
+}
 pub fn autostart() -> bool {
-    let off = util::reg_bytes(HKEY_CURRENT_USER, APPROVED, APP).is_some_and(|b| b.first().is_some_and(|b| b & 1 != 0));
-    !off && util::reg_text(HKEY_CURRENT_USER, RUN, APP).is_some_and(|e| starts(&e))
+    !disabled() && util::reg_text(HKEY_CURRENT_USER, RUN, APP).is_some_and(|e| starts(&e))
+}
+fn needs_repair(entry: Option<&str>, opted_in: bool, disabled: bool) -> bool {
+    !disabled && entry.map_or(opted_in, |e| !starts(e))
 }
 /// The copy that was to start with Windows is gone or lies elsewhere now: then it is this one. Another copy that is
 /// still there was chosen, and stays.
 pub fn mend_autostart() {
-    if util::reg_text(HKEY_CURRENT_USER, RUN, APP).is_some_and(|e| !starts(&e)) {
+    let opted_in = util::reg_u32(HKEY_CURRENT_USER, PREFS, START) == Some(1);
+    if needs_repair(util::reg_text(HKEY_CURRENT_USER, RUN, APP).as_deref(), opted_in, disabled()) {
         let _ = util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &format!("\"{}\"", exe().display()));
     }
 }
 pub fn set_autostart(on: bool) -> Done {
-    util::reg_delete(HKEY_CURRENT_USER, APPROVED, APP);
     if on {
-        util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &format!("\"{}\"", exe().display()))
+        util::reg_set_text(HKEY_CURRENT_USER, RUN, APP, &format!("\"{}\"", exe().display()))?;
+        // Only an explicit action may change Task Manager's disabled state.
+        if disabled() {
+            util::reg_delete(HKEY_CURRENT_USER, APPROVED, APP);
+        }
     } else {
+        util::reg_delete(HKEY_CURRENT_USER, PREFS, START);
         util::reg_delete(HKEY_CURRENT_USER, RUN, APP);
-        Ok(())
     }
+    let remains = !on && (util::reg_text(HKEY_CURRENT_USER, RUN, APP).is_some() || util::reg_u32(HKEY_CURRENT_USER, PREFS, START) == Some(1));
+    if autostart() != on || remains {
+        return Err(wrong(tr("Could not change Windows startup settings")));
+    }
+    if on {
+        util::reg_set_u32(HKEY_CURRENT_USER, PREFS, START, 1)?;
+    }
+    Ok(())
 }
 
 fn folder(var: &str, rest: &str) -> PathBuf {
@@ -96,8 +141,10 @@ pub fn install() -> Done {
         stop(&to)?;
         std::fs::create_dir_all(home()).map_err(wrong)?;
         // Install the companion from the same build, never from PATH.
-        let companion = from.with_file_name(winkik_core::EXPLORER);
-        std::fs::copy(companion, home().join(winkik_core::EXPLORER)).map_err(wrong)?;
+        if EXPLORER_BYTES.is_none() {
+            let companion = from.with_file_name(winkik_core::EXPLORER);
+            std::fs::copy(companion, home().join(winkik_core::EXPLORER)).map_err(wrong)?;
+        }
         std::fs::copy(&from, &to).map_err(wrong)?;
     }
     let path = to.to_string_lossy();
@@ -340,6 +387,28 @@ mod tests {
     use super::{copy, starts};
     use std::path::Path;
 
+    #[test]
+    fn startup_preference_survives_missing_entry_but_respects_windows() {
+        let here = std::env::current_exe().unwrap();
+        assert!(!super::needs_repair(None, false, false));
+        assert!(super::needs_repair(None, true, false));
+        assert!(!super::needs_repair(None, true, true));
+        assert!(!super::needs_repair(here.to_str(), true, false));
+        assert!(super::needs_repair(Some("gone.exe"), true, false));
+        assert!(!super::needs_repair(Some("gone.exe"), true, true));
+    }
+    #[test]
+    fn companion_is_repaired_and_updates_leave_open_files_alone() {
+        let dir = std::env::temp_dir().join(format!("winkik-bundle-{}", std::process::id()));
+        let path = super::unpack(&dir, b"first").unwrap();
+        std::fs::write(&path, b"broken").unwrap();
+        assert_eq!(super::unpack(&dir, b"first").unwrap(), path);
+        let next = super::unpack(&dir, b"second").unwrap();
+        assert_ne!(path, next);
+        assert_eq!(std::fs::read(path).unwrap(), b"first");
+        assert_eq!(std::fs::read(next).unwrap(), b"second");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn notices_that_the_copy_to_start_is_gone() {
         let here = std::env::current_exe().unwrap().display().to_string();

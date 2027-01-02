@@ -1,4 +1,4 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(not(test), windows_subsystem = "windows")]
 mod acts;
 mod app;
 mod ask;
@@ -104,6 +104,10 @@ fn run(trial: bool) {
             return;
         }
         std::thread::sleep(Duration::from_millis(50));
+    }
+    if let Err(e) = install::prepare_explorer() {
+        install::failed(&e);
+        std::process::exit(1);
     }
     let var = |k: &str| std::env::var(k).ok();
     let screens = var("WINKIK_SCREEN").map_or(0, |s| s.split(',').filter_map(|n| n.trim().parse::<u32>().ok()).filter(|n| *n < 32).fold(0, |bits, n| bits | 1 << n));

@@ -1,9 +1,24 @@
 //! WinKIK's process boundary. Only the file manager handles file navigation.
 //! Windows handles the original request when a module cannot be started.
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 pub const EXPLORER: &str = "winkik-explorer.exe";
+static EMBEDDED: OnceLock<PathBuf> = OnceLock::new();
+
+/// The release bundle unpacks its companion before starting the UI.
+pub fn use_embedded_explorer(path: PathBuf) {
+    assert!(path.is_absolute() && path.ends_with(EXPLORER));
+    let _ = EMBEDDED.set(path);
+}
+
+fn companion(shell: &Path) -> PathBuf {
+    EMBEDDED
+        .get()
+        .cloned()
+        .unwrap_or_else(|| shell.with_file_name(EXPLORER))
+}
 
 #[derive(Clone, Copy, Debug)]
 pub enum Browse<'a> {
@@ -13,7 +28,7 @@ pub enum Browse<'a> {
 }
 
 fn command(shell: &Path, preferred: Option<&Path>, request: Browse<'_>) -> Option<Command> {
-    let bundled = shell.with_file_name(EXPLORER);
+    let bundled = companion(shell);
     let program = preferred.unwrap_or(&bundled);
     // Never resolve a program against the working directory or PATH.
     if !program.is_absolute() || program == shell {
@@ -52,7 +67,7 @@ pub fn browse(preferred: Option<&str>, request: Browse<'_>) -> bool {
 }
 
 pub fn explorer_available() -> bool {
-    std::env::current_exe().is_ok_and(|exe| exe.with_file_name(EXPLORER).is_file())
+    std::env::current_exe().is_ok_and(|exe| companion(&exe).is_file())
 }
 
 #[cfg(test)]
